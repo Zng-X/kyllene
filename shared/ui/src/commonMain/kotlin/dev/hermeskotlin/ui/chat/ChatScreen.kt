@@ -187,6 +187,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.runtime.Composable
@@ -323,8 +324,9 @@ import dev.hermeskotlin.core.chat.subagentRows
 import com.composables.icons.lucide.Hourglass
 import com.composables.icons.lucide.MonitorSmartphone
 import dev.hermeskotlin.core.chat.GeneratedImage
+import dev.hermeskotlin.core.chat.ReplyPart
 import dev.hermeskotlin.core.chat.asMedia
-import dev.hermeskotlin.core.chat.extractReplyMedia
+import dev.hermeskotlin.core.chat.extractReplyContent
 import dev.hermeskotlin.core.chat.unservableEchoes
 import dev.hermeskotlin.core.chat.ToolActivity
 import dev.hermeskotlin.core.chat.TodoList
@@ -3726,10 +3728,12 @@ internal fun AssistantReply(
     // Pictures image_generate made show where it ran, as on Desktop: the model may never name them.
     val generated = remember(message.tools) { message.tools.mapNotNull { it.generatedImage }.distinctBy { it.source } }
     val visibleText = if (message.streaming && TranscriptRows.mayBeSilence(message.text)) "" else message.text
-    val (text, media) = remember(visibleText, generated, unservable) { extractReplyMedia(visibleText, generated + unservable) }
+    val (text, media, blocks) = remember(visibleText, generated, unservable) {
+        extractReplyContent(visibleText, generated + unservable)
+    }
+    val firstProse = remember(blocks) { blocks.indexOfFirst { it is ReplyPart.Prose } }
     val generatedMedia = remember(generated) { generated.map { it.asMedia() } }
-    val gallery = remember(generatedMedia, media) { replyGalleryImages(generatedMedia + media) }
-    val imageState = remember(message.key) { ReplyImageGalleryState() }
+    val generatedState = remember(message.key) { ReplyImageGalleryState() }
     val scopeTracker = remember(message.key) { ReplyMediaScopeTracker(message.key) }
     val completedTools = message.tools.count { it.completed }
     val hasGatewayImage = remember(media) { media.any { it.isImage && it.onGateway && !it.generated } }
@@ -3737,7 +3741,7 @@ internal fun AssistantReply(
         if (hasGatewayImage) gatewayMediaDeliveryCount(visibleText, media) else 0
     }
     val mediaScope = scopeTracker.scopeFor(message.streaming, hasGatewayImage, mediaMentions, completedTools)
-    val reveal = imageState.reveal(gallery.isNotEmpty(), galleryAtEnd, onRevealFrame)
+    val generatedReveal = generatedState.reveal(generatedMedia.isNotEmpty(), galleryAtEnd && blocks.isEmpty(), onRevealFrame)
     val hover = remember { MutableInteractionSource() }
     val hovered by hover.collectIsHoveredAsState()
     // A desktop's right-click on a reply offers what its icons do, as a prompt's does; with part of it selected,
@@ -3807,14 +3811,14 @@ internal fun AssistantReply(
             }
         }
         if (generatedMedia.isNotEmpty()) ReplyMediaList(
-            generatedMedia, gallery, imageState = imageState,
-            messageKey = message.key, mediaScope = mediaScope, reveal = reveal,
+            generatedMedia, imageState = generatedState,
+            messageKey = message.key, mediaScope = mediaScope, reveal = generatedReveal,
         )
         // Shown whatever the tool-activity setting: the work happens out of sight, in other agents.
         DelegationActivity(message.tools.filter { it.name == "delegate_task" }, message.key)
         // Messages to other bots, said whatever the tool-activity setting: they're part of the conversation.
         message.tools.filter { it.name == MESSAGE_AGENT_TOOL }.forEach { MessagedLine(it) }
-        if (text.isNotBlank()) {
+        if (blocks.isNotEmpty()) {
             // Named the way the agent will know it: the newest reply, or an older one by its first words.
             val source = remember(message.key, text, last) {
                 CommentSource(
@@ -3825,11 +3829,32 @@ internal fun AssistantReply(
             }
             // Not while it streams: the text and its blocks are still changing under the selection.
             CommentableSelection(source.takeUnless { message.streaming }, selection) {
-                MarkdownText(
-                    remember(text) { linkFileUris(text) },
-                    modifier = if (isDesktop) growth.paragraph.pointerHoverIcon(PointerIcon.Text) else growth.paragraph,
-                    streaming = message.streaming,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(ReplyGap)) {
+                    blocks.forEachIndexed { index, block ->
+                        when (block) {
+                            is ReplyPart.Prose -> {
+                                val paragraph = if (index == firstProse) growth.paragraph else Modifier
+                                MarkdownText(
+                                    remember(block.text) { linkFileUris(block.text) },
+                                    modifier = if (isDesktop) paragraph.pointerHoverIcon(PointerIcon.Text) else paragraph,
+                                    streaming = message.streaming,
+                                )
+                            }
+                            is ReplyPart.Media -> key(message.key, block.items.first().source) {
+                                val gallery = remember(block.items) { replyGalleryImages(block.items) }
+                                val imageState = remember { ReplyImageGalleryState() }
+                                val reveal = imageState.reveal(gallery.isNotEmpty(), galleryAtEnd && index == blocks.lastIndex, onRevealFrame)
+                                DisableSelection {
+                                    ReplyMediaList(
+                                        block.items, gallery, imageState = imageState, messageKey = message.key,
+                                        mediaScope = mediaScope, reveal = reveal,
+                                        modifier = if (firstProse >= 0 && index > firstProse) growth.followingMedia else Modifier,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         // Screens the agent drew, under what it said and whatever the tool-activity setting: they're for the user to answer.
@@ -3842,10 +3867,6 @@ internal fun AssistantReply(
         if (settings.showLinkPreviews && !message.streaming) {
             LinkPreviewCards(text, message.key, previews, following, onPreviewFrame)
         }
-        if (media.isNotEmpty()) ReplyMediaList(
-            media, gallery, showGallery = generatedMedia.isEmpty(), imageState = imageState,
-            messageKey = message.key, mediaScope = mediaScope, reveal = reveal, modifier = growth.followingMedia,
-        )
         when (message.outcome) {
             TurnOutcome.Error -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 UnstyledIcon(Lucide.CircleAlert, contentDescription = null, tint = Theme[colors][danger], modifier = Modifier.size(16.dp))
@@ -3862,15 +3883,16 @@ internal fun AssistantReply(
             }
         }
         val usage = message.usage?.takeIf { settings.showUsage && !message.streaming }
-        val actions = if (actionable) listOfNotNull(
+        val commands = if (actionable) listOfNotNull(
             onBranch?.let { RowMenuItem(branchLabel, Lucide.GitBranch, run = it) },
             onRegenerate?.let { RowMenuItem(regenerateLabel, Lucide.RefreshCw, run = it) },
             onReadAloud?.takeIf { !reading && speakable }?.let { read -> RowMenuItem(readAloudLabel, Lucide.Volume2) { read(text) } },
         ) else emptyList()
+        val actions = if (message.streaming || media.isEmpty()) commands else commands + widgetMenuItems(media)
         val react = onReact.takeIf { !message.streaming && message.reactionRowId != null }
         val reaction = message.userReaction.takeUnless { message.streaming }
         val hasMore = actions.isNotEmpty() || react != null
-        if (copyable || usage != null || react != null || reaction != null) {
+        if (copyable || usage != null || hasMore || reaction != null) {
             var keysInside by remember { mutableStateOf(false) }
             var moreOpen by remember { mutableStateOf(false) }
             LaunchedEffect(hasMore) { if (!hasMore) moreOpen = false }

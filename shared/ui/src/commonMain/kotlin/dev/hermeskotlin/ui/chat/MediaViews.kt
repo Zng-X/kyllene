@@ -81,6 +81,7 @@ import com.composables.icons.lucide.Image
 import com.composables.icons.lucide.ImageOff
 import com.composables.icons.lucide.Lucide
 import dev.hermeskotlin.ui.shareIcon
+import dev.hermeskotlin.ui.sessions.RowMenuItem
 import com.composables.icons.lucide.X
 import com.composeunstyled.Text
 import com.composeunstyled.UnstyledIcon
@@ -159,7 +160,7 @@ internal class ViewerImage(
 
 private val ViewerImage.frameKey: Any get() = source?.let { it to mediaScope } ?: this
 
-/** The pictures and files a reply delivered, under its text. */
+/** One group of pictures or a file delivered in a reply. */
 @Composable
 internal fun ReplyMediaList(
     media: List<ReplyMedia>,
@@ -407,12 +408,43 @@ internal fun webHost(source: String): String? {
     return source.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@')
 }
 
-/** The shared frame and file actions for a preview rendered in the chat. */
+/** Keep file actions in the reply menu, even if the widget couldn't be displayed. */
+@Composable
+internal fun widgetMenuItems(media: List<ReplyMedia>): List<RowMenuItem> {
+    val files = LocalWidgetFiles.current ?: return emptyList()
+    val widgets = remember(media) { media.mapNotNull(::widgetFile).distinctBy { it.path } }
+    if (widgets.isEmpty()) return emptyList()
+    val actions = rememberMediaActions()
+    val notify = LocalNotice.current
+    return widgets.flatMapIndexed { index, file -> key(files.identity, files.cache, file) {
+        val scope = rememberCoroutineScope()
+        var busy by remember { mutableStateOf(false) }
+        fun fetch(action: suspend (ByteArray, String) -> String?) {
+            if (busy) return
+            busy = true
+            scope.launch {
+                try {
+                    when (val result = downloadWidget(files, file)) {
+                        is FileDownload.Ready -> action(result.bytes, file.name)?.let(notify)
+                        is FileDownload.Failed -> notify(fileProblemWords(result.problem))
+                    }
+                } finally {
+                    busy = false
+                }
+            }
+        }
+        val label = if (widgets.size == 1) file.name else "${index + 1} · ${file.name}"
+        listOf(
+            RowMenuItem(stringResource(Res.string.chat_save_named, label), Lucide.Download) { fetch(actions::save) },
+            RowMenuItem(shareNamed(label), shareIcon) { fetch(actions::shareFailure) },
+        )
+    } }
+}
+
+/** A widget is part of the reply, not an attachment with a file toolbar. */
 @Composable
 internal fun InlineFilePreviewFrame(
-    item: ReplyMedia,
     maxWidth: Dp,
-    download: (suspend () -> FileDownload)?,
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(Theme[radii][radiusMedium])
@@ -420,8 +452,6 @@ internal fun InlineFilePreviewFrame(
         Modifier.widthIn(max = maxWidth).fillMaxWidth()
             .clip(shape).border(1.dp, Theme[colors][stroke], shape).background(Theme[colors][surface]),
     ) {
-        ReplyFile(item, download = download, insidePreview = true)
-        Spacer(Modifier.fillMaxWidth().height(1.dp).background(Theme[colors][stroke]))
         content()
     }
 }
@@ -430,7 +460,6 @@ internal fun InlineFilePreviewFrame(
 @Composable
 internal fun ReplyFile(
     item: ReplyMedia,
-    download: (suspend () -> FileDownload)? = null,
     insidePreview: Boolean = false,
     imageBytes: ByteArray? = null,
     visible: Boolean = true,
@@ -452,10 +481,6 @@ internal fun ReplyFile(
             try {
                 when {
                     imageActions -> imageBytes?.let { action(it, item.name.withImageExtension(it)) }
-                    download != null -> when (val result = download()) {
-                        is FileDownload.Ready -> action(result.bytes, item.name)
-                        is FileDownload.Failed -> notify(fileProblemWords(result.problem))
-                    }
                     else -> {
                         val bytes = if (cache != null) cache.download(item.source) else load(item.source)
                         if (bytes == null) notify(getString(Res.string.chat_get_failed_named, item.name))

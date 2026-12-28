@@ -1,5 +1,6 @@
 package dev.hermeskotlin.core.chat
 
+import dev.hermeskotlin.core.media.replyWebLinks
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -81,6 +82,15 @@ class ReplyMediaTest {
         val (_, media) = extractReplyMedia("![cat](/tmp/cat.png)\n::preview{file=\"/tmp/cat.png\"}")
         assertTrue(media.single().isImage)
         assertTrue(media.single().preview)
+    }
+
+    @Test
+    fun aLaterPreviewDoesNotMoveAPicturePastItsCaption() {
+        for (first in listOf("![a](/a.png)", "MEDIA:/a.png")) {
+            val reply = extractReplyContent("$first\nCaption\n::preview{file=\"/a.png\"}")
+            assertEquals(listOf(ReplyPart.Media(reply.media), ReplyPart.Prose("Caption")), reply.parts)
+            assertTrue(reply.media.single().isImage)
+        }
     }
 
     @Test
@@ -281,8 +291,142 @@ class ReplyMediaTest {
     }
 
     @Test
+    fun partsKeepImagesAndWidgetsWhereTheReplyPutThem() {
+        val parts = extractReplyContent(
+            "First\n\nMEDIA:/tmp/a.png\n\nSecond\n\n![B](/tmp/b.png)\n\n::preview{file=\"/tmp/chart.html\"}\n\nThird",
+        ).parts
+        assertEquals(
+            listOf(
+                ReplyPart.Prose("First"),
+                ReplyPart.Media(listOf(ReplyMedia("/tmp/a.png", "a.png", isImage = true))),
+                ReplyPart.Prose("Second"),
+                ReplyPart.Media(listOf(ReplyMedia("/tmp/b.png", "b.png", isImage = true))),
+                ReplyPart.Media(listOf(ReplyMedia("/tmp/chart.html", "chart.html", isImage = false, preview = true))),
+                ReplyPart.Prose("Third"),
+            ),
+            parts,
+        )
+    }
+
+    @Test
+    fun aPictureInsideMarkdownFollowsTheWholeBlock() {
+        val image = ReplyPart.Media(listOf(ReplyMedia("/a.png", "a.png", isImage = true)))
+        val samples = listOf(
+            "| a | b |\n|---|---|\n| x | ![a](/a.png) |\n| y | z |" to "| a | b |\n|---|---|\n| x |  |\n| y | z |",
+            "[![logo](/a.png)](https://example.org)" to "[](https://example.org)",
+            "1. One ![a](/a.png) end\n2. Two" to "1. One  end\n2. Two",
+            "- One MEDIA:/a.png\n- Two" to "- One\n- Two",
+        )
+        for ((input, markdown) in samples) {
+            val parts = extractReplyContent("$input\n\nAfter").parts
+            assertEquals(listOf(ReplyPart.Prose(markdown), image, ReplyPart.Prose("After")), parts, input)
+        }
+    }
+
+    @Test
+    fun referenceLinksStillResolveAcrossAPictureInEitherDirection() {
+        val before = "[Guide][1]\n\n[Site]: https://example.org/site"
+        val after = "[site][]\n\n[1]: https://example.org/guide \"Guide\""
+        val reply = extractReplyContent("$before\n\nMEDIA:/a.png\n\n$after")
+        assertEquals(3, reply.parts.size)
+        assertEquals(ReplyPart.Media(reply.media), reply.parts[1])
+        assertEquals(listOf("https://example.org/guide"), replyWebLinks((reply.parts.first() as ReplyPart.Prose).text))
+        assertEquals(listOf("https://example.org/site"), replyWebLinks((reply.parts.last() as ReplyPart.Prose).text))
+        assertEquals("$before\n\n$after", reply.text)
+    }
+
+    @Test
+    fun codeAfterAPictureKeepsItsIndent() {
+        val code = "    val n = 1\n    run()"
+        val reply = extractReplyContent("Before\n\n![a](/a.png)\n\n$code")
+        assertEquals(ReplyPart.Prose(code), reply.parts.last())
+    }
+
+    @Test
+    fun partsKeepInlineMediaBetweenTheWordsAroundIt() {
+        val parts = extractReplyContent("Before MEDIA:/tmp/a.png after").parts
+        assertEquals(
+            listOf(
+                ReplyPart.Prose("Before"),
+                ReplyPart.Media(listOf(ReplyMedia("/tmp/a.png", "a.png", isImage = true))),
+                ReplyPart.Prose("after"),
+            ),
+            parts,
+        )
+    }
+
+    @Test
+    fun partsKeepADuplicateMentionOnceAtItsFirstPlace() {
+        val parts = extractReplyContent("A\nMEDIA:/tmp/a.png\nB\nMEDIA:/tmp/a.png\nC").parts
+        assertEquals(
+            listOf(
+                ReplyPart.Prose("A"),
+                ReplyPart.Media(listOf(ReplyMedia("/tmp/a.png", "a.png", isImage = true))),
+                ReplyPart.Prose("B\n\nC"),
+            ),
+            parts,
+        )
+    }
+
+    @Test
+    fun aLaterMarkdownImageDoesNotMoveAnEarlierDelivery() {
+        val first = ReplyPart.Media(listOf(ReplyMedia("/a.png", "a.png", isImage = true)))
+        val between = ReplyPart.Prose("Between")
+        assertEquals(listOf(first, between), extractReplyContent("MEDIA:/a.png\r\nBetween\r\n![copy](/a.png)").parts)
+        assertEquals(listOf(first, between), extractReplyContent("![first](/a.png)\nBetween\nMEDIA:/a.png").parts)
+    }
+
+    @Test
+    fun generatedImagesAreNotDeliveredAgainByAnyOfTheirPaths() {
+        val generated = GeneratedImage("/g.png", listOf("/g.png", "/sandbox/g.png"))
+        val reply = "MEDIA:/g.png\nBetween\n![copy](/sandbox/g.png)\nMEDIA:file:///g.png\n/sandbox/g.png"
+        assertEquals(listOf(ReplyPart.Prose("Between")), extractReplyContent(reply, listOf(generated)).parts)
+        val earlier = generated.copy(echoes = listOf("/sandbox/g.png"))
+        assertEquals(
+            listOf(ReplyPart.Media(listOf(ReplyMedia("/g.png", "g.png", isImage = true)))),
+            extractReplyContent("MEDIA:/g.png\nMEDIA:/sandbox/g.png", listOf(earlier)).parts,
+        )
+    }
+
+    @Test
+    fun privateUseCharactersInTheReplyAreNeverMediaReferences() {
+        val literal = "\uE10079\uE101 and `\uE1000\uE101`"
+        assertEquals(
+            listOf(ReplyPart.Prose(literal), ReplyPart.Media(listOf(ReplyMedia("/a.png", "a.png", isImage = true)))),
+            extractReplyContent("$literal\nMEDIA:/a.png").parts,
+        )
+    }
+
+    @Test
+    fun aRepeatedWidgetAppearsOnlyAtItsFirstExplicitPreview() {
+        val preview = "::preview{file=\"/chart.html\"}"
+        val reply = "MEDIA:/chart.html\nBefore\n![old](/chart.html)\n$preview\nAfter\n$preview"
+        assertEquals(
+            listOf(
+                ReplyPart.Prose("Before"),
+                ReplyPart.Media(listOf(ReplyMedia("/chart.html", "chart.html", isImage = false, preview = true))),
+                ReplyPart.Prose("After"),
+            ),
+            extractReplyContent(reply).parts,
+        )
+    }
+
+    @Test
+    fun partsLeaveCodeUntouched() {
+        val parts = extractReplyContent("```\nMEDIA:/tmp/a.png\n```\nAfter MEDIA:/tmp/b.png").parts
+        assertEquals(
+            listOf(
+                ReplyPart.Prose("```\nMEDIA:/tmp/a.png\n```\nAfter"),
+                ReplyPart.Media(listOf(ReplyMedia("/tmp/b.png", "b.png", isImage = true))),
+            ),
+            parts,
+        )
+    }
+
+    @Test
     fun plainTextIsUntouched() {
         val text = "No pictures here, just [a link](https://example.com)."
         assertEquals(text to emptyList(), extractReplyMedia(text))
+        assertEquals(listOf(ReplyPart.Prose(text)), extractReplyContent(text).parts)
     }
 }

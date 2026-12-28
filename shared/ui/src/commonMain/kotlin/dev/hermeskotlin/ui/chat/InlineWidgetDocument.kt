@@ -50,6 +50,31 @@ internal fun cssColor(argb: Int): String {
  */
 internal const val WIDGET_REPORT = "widget:"
 
+/** A widget link the app opens outside the sandbox; the wrapper's title carries it like a report. */
+internal const val WIDGET_LINK = "widgetlink:"
+
+private const val MAX_WIDGET_LINK = 2048
+private val WIDGET_LINK_SCHEMES = setOf("http", "https", "mailto", "tel")
+
+/** A link the wrapper reported from a widget tap, when it is a web, mail or telephone link; else null. */
+internal fun widgetLink(title: String?): String? {
+    if (title == null || !title.startsWith(WIDGET_LINK)) return null
+    val report = title.removePrefix(WIDGET_LINK)
+    if ((report.substringBefore(':').toIntOrNull() ?: 0) <= 0) return null
+    val link = report.substringAfter(':', "")
+    if (link.length > MAX_WIDGET_LINK || link.any { it.isISOControl() } || link.substringAfter(':', "").isBlank()) return null
+    return link.takeIf { it.substringBefore(':', "").lowercase() in WIDGET_LINK_SCHEMES }
+}
+
+/** Transfer the first port before any widget script runs. Only the trusted click listener keeps its peer. */
+private const val LINK_SCRIPT = "<script>(function(){var c=new MessageChannel(),send=c.port1.postMessage.bind(c.port1);" +
+    "parent.postMessage('heraldLinks','*',[c.port2]);" +
+    "document.addEventListener('click',function(e){" +
+    "var t=e.target,a=t&&t.closest?t.closest('a[href]'):null;if(!a)return;" +
+    "e.preventDefault();if(!e.isTrusted)return;var h=a.getAttribute('href')||'';" +
+    "if(h.length>0&&h.length<=$MAX_WIDGET_LINK)send(h)" +
+    "},true)})();</script>"
+
 /** No native bridge: the wrapper only turns a well-formed report from its own frame into its title. */
 private const val REPORT_SCRIPT = "<script>(function(){var last=null,queued=false,dirty=true,scanned=0,timer=0,picks=[]," +
     // Per document: a reloaded widget's first report differs from the last one's, so the title changes.
@@ -159,7 +184,7 @@ internal fun widgetKeepsDrag(report: WidgetReport, x: Float, y: Float, dx: Float
 /** A separate, opaque-origin document: HTML cannot escape srcdoc into the app-owned wrapper. */
 internal fun widgetDocument(html: String, theme: WidgetTheme, font: String): String {
     val prelude = "<meta http-equiv=\"Content-Security-Policy\" content=\"frame-src 'none'\">" +
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" + REPORT_SCRIPT +
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" + REPORT_SCRIPT + LINK_SCRIPT +
         "<style>@font-face{font-family:Herald;src:url(data:font/ttf;base64,$font)}" +
         ":root{color-scheme:${if (theme.dark) "dark" else "light"};--foreground:${theme.foreground};" +
         "--muted-foreground:${theme.muted};--accent:${theme.accent};--border:${theme.border};--card:${theme.card}}" +
@@ -174,5 +199,11 @@ internal fun widgetDocument(html: String, theme: WidgetTheme, font: String): Str
         "<style>html,body{margin:0;height:100%;background:transparent}iframe{display:block;width:100%;height:100%;border:0}</style>" +
         "<script>addEventListener('message',function(e){var f=document.querySelector('iframe'),v=e.data&&e.data.heraldReport;" +
         "if(f&&e.source===f.contentWindow&&typeof v==='string'&&/^t?b?\\|[0-9,;-]{0,500}\\|[0-9a-z]{1,8}\\|[0-9]{1,5},[0-9]{1,5}$/.test(v))document.title='$WIDGET_REPORT'+v})</script>" +
+        // A normal postMessage from the widget cannot stand in for a tap, even from the right frame.
+        "<script>(function(){var n=0;function connect(e){var f=document.querySelector('iframe');" +
+        "if(!f||e.source!==f.contentWindow||e.data!=='heraldLinks'||e.ports.length!==1)return;" +
+        "removeEventListener('message',connect);e.ports[0].onmessage=function(m){var h=m.data;" +
+        "if(typeof h==='string'&&h.length<=$MAX_WIDGET_LINK&&/^(https?|mailto|tel):/i.test(h))" +
+        "document.title='$WIDGET_LINK'+(++n)+':'+h}}addEventListener('message',connect)})();</script>" +
         "</head><body><iframe title=\"HTML widget\" sandbox=\"allow-scripts\" srcdoc=\"$content\"></iframe></body></html>"
 }

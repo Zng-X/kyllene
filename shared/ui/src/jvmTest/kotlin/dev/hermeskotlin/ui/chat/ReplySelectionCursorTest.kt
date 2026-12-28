@@ -13,17 +13,63 @@ import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.semantics.SemanticsOwner
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.rightClick
+import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.IntSize
 import com.composeunstyled.theme.ColorScheme
 import dev.hermeskotlin.core.chat.ChatMessage
 import dev.hermeskotlin.designsystem.HermesTheme
 import dev.hermeskotlin.designsystem.LocalDesktopLayout
+import dev.hermeskotlin.designsystem.components.TextHighlight
+import dev.hermeskotlin.ui.PlatformTextContextMenu
+import dev.hermeskotlin.ui.useAppTextContextMenu
 import kotlinx.coroutines.Dispatchers
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 @OptIn(ExperimentalComposeUiApi::class, InternalComposeUiApi::class)
 class ReplySelectionCursorTest {
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun aCommentCanSpanAnInlineFileWithoutQuotingItsName() = runComposeUiTest {
+        var quote: String? = null
+        val host = object : CommentHost {
+            override fun canAskAside() = false
+            override fun highlights(messageKey: String) = emptyList<TextHighlight>()
+            override fun onSelection(action: SelectionAction, source: CommentSource, anchor: SelectionAnchor) {
+                quote = anchor.text
+            }
+        }
+        useAppTextContextMenu()
+        setContent {
+            HermesTheme(ColorScheme.Light) {
+                CompositionLocalProvider(LocalDesktopLayout provides true, LocalCommentHost provides host) {
+                    PlatformTextContextMenu {
+                        val reply = ChatMessage.Assistant("reply", text = "Before\nMEDIA:/notes.pdf\nAfter")
+                        AssistantReply(reply, null, null, last = true)
+                    }
+                }
+            }
+        }
+        val first = onNodeWithText("Before")
+        val start = first.fetchSemanticsNode().boundsInRoot
+        val end = onNodeWithText("After").fetchSemanticsNode().boundsInRoot
+        first.performMouseInput {
+            moveTo(Offset(1f, center.y))
+            press()
+            moveTo(Offset(20f, center.y))
+            moveTo(Offset(end.right - 1f, end.center.y) - start.topLeft)
+            release()
+        }
+        first.performMouseInput { rightClick(Offset(10f, center.y)) }
+        onNodeWithText("Comment").performClick()
+        runOnIdle { assertEquals("Before\nAfter", quote) }
+    }
+
     @Test
     fun theTextCursorStaysVisibleWhileDraggingAcrossParagraphs() {
         val first = "A paragraph to start selecting from."

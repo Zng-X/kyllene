@@ -110,6 +110,19 @@ class InlineWidgetTest {
     }
 
     @Test
+    fun widgetLinkReportsOnlyWebMailAndPhoneLinks() {
+        assertEquals("https://example.com/a?b=1", widgetLink("widgetlink:1:https://example.com/a?b=1"))
+        assertEquals("mailto:someone@example.com", widgetLink("widgetlink:2:mailto:someone@example.com"))
+        assertEquals("tel:+123", widgetLink("widgetlink:3:tel:+123"))
+        listOf(null, "", "widget:tb||k3x9a", "widgetlink:", "widgetlink:1:", "widgetlink:1:javascript:alert(1)",
+            "widgetlink:bad:https://example.com", "widgetlink:1:tel:", "widgetlink:1:https://example.com/\n",
+            "widgetlink:1:intent://example.com", "widgetlink:1:data:text/html,foo",
+            "widgetlink:1:file:///etc/passwd", "widgetlink:1:https://example.com/" + "a".repeat(2048)).forEach {
+            assertNull(widgetLink(it), it.orEmpty())
+        }
+    }
+
+    @Test
     fun aReportReadsItsEndsAndAreas() {
         assertEquals(WidgetReport(atTop = true, atBottom = false, keeps = listOf(WidgetArea(0f, 10f, 300f, 40f))),
             widgetReport("${WIDGET_REPORT}t|0,10,300,40|k3x9a"))
