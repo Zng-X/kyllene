@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.composeunstyled.Text
@@ -122,6 +123,7 @@ private fun WidgetFrame(item: ReplyMedia, file: GatewayFile, files: WidgetFiles,
     var attempt by remember { mutableIntStateOf(0) }
     var failed by remember(attempt) { mutableStateOf<String?>(null) }
     var preview by remember(attempt) { mutableStateOf(files.cache[previewKey]) }
+    val links = LocalUriHandler.current
     val loadProblem by key(attempt) {
         produceState<FileProblem?>(null) {
             if (preview == null) {
@@ -139,7 +141,7 @@ private fun WidgetFrame(item: ReplyMedia, file: GatewayFile, files: WidgetFiles,
         css(Theme[colors][stroke]), css(Theme[colors][surface]), Theme[colors][background].luminance() < 0.5f,
         Theme[typography][bodySmall].fontSize.value * LocalDensity.current.fontScale,
     )
-    InlineFilePreviewFrame(item, maxWidth = READING_WIDTH, download = { downloadWidget(files, file) }) {
+    InlineFilePreviewFrame(maxWidth = READING_WIDTH) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = maxWidth
             val restored = remember(attempt, width, theme) { files.cache.height(previewKey, width, theme) }
@@ -153,6 +155,7 @@ private fun WidgetFrame(item: ReplyMedia, file: GatewayFile, files: WidgetFiles,
                     WidgetWebView(
                         current.text, theme, item.name,
                         Modifier.fillMaxWidth().height(height),
+                        onOpenLink = { link -> runCatching { links.openUri(link) } },
                         onReport = { report ->
                             // A restarted page can report intermediate heights as it paints. Its cached
                             // frame stays fixed for this visit; overflowing content scrolls inside it.
@@ -180,4 +183,4 @@ private fun WidgetFrame(item: ReplyMedia, file: GatewayFile, files: WidgetFiles,
 }
 
 @Composable
-internal expect fun WidgetWebView(html: String, theme: WidgetTheme, name: String, modifier: Modifier, onReport: (WidgetReport) -> Unit, onFailure: (String) -> Unit)
+internal expect fun WidgetWebView(html: String, theme: WidgetTheme, name: String, modifier: Modifier, onReport: (WidgetReport) -> Unit, onOpenLink: (String) -> Unit, onFailure: (String) -> Unit)

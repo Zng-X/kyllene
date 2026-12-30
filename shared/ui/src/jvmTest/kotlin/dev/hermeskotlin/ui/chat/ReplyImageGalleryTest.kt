@@ -941,7 +941,7 @@ class ReplyImageGalleryTest {
     }
 
     @Test
-    fun unrelatedToolCompletionsDoNotRedownloadMediaOrReloadInlineWidget() = runDesktopComposeUiTest(width = 640, height = 960) {
+    fun unrelatedToolCompletionsDoNotRedownloadMediaOrReloadInlineWidget() = runDesktopComposeUiTest(width = 360, height = 1400) {
         val genPath = "/opt/data/cache/generated/art.png"
         val chartPath = "/opt/data/cache/scratch/chart.png"
         val widgetPath = "/opt/data/cache/scratch/dash.html"
@@ -973,7 +973,7 @@ class ReplyImageGalleryTest {
         var message by mutableStateOf(
             ChatMessage.Assistant(
                 key = "live-1",
-                text = "Draft:\nMEDIA:$chartPath\n::preview{file=\"$widgetPath\"}",
+                text = "MEDIA:$genPath\nDraft:\nMEDIA:$chartPath\nDetails:\n![copy]($chartPath)\n::preview{file=\"$widgetPath\"}",
                 streaming = true,
                 tools = listOf(
                     ToolActivity("t1", "image_generate", completed = true, generatedImage = GeneratedImage(genPath, listOf(genPath))),
@@ -994,8 +994,18 @@ class ReplyImageGalleryTest {
             }
         }
 
-        val chartThumb = hasContentDescription("chart.png") and isSelectable()
-        waitUntil { onAllNodes(chartThumb).fetchSemanticsNodes().size == 1 && mediaFetches.size == 2 && widgetLoads.size == 1 }
+        val chartPreview = hasContentDescription("chart.png") and !isSelectable()
+        waitUntil { onAllNodes(chartPreview).fetchSemanticsNodes().size == 1 && mediaFetches.size == 2 && widgetLoads.size == 1 }
+        val positions = listOf(
+            onNode(hasContentDescription("art.png") and !isSelectable()),
+            onNodeWithText("Draft:", substring = true),
+            onNode(chartPreview),
+            onNodeWithText("Details:", substring = true),
+            onNodeWithText("Click to retry.", substring = true),
+        ).map { it.fetchSemanticsNode().boundsInRoot.top }
+        assertTrue(positions.zipWithNext().all { (a, b) -> a < b }, "Reply order: $positions")
+        onNodeWithText("dash.html").assertDoesNotExist()
+        assertTrue(centerPixel(onNode(chartPreview).captureToImage().toPixelMap()).red > 0.8f)
         assertEquals(1, mediaFetches.count { it.first == genPath })
         assertEquals(1, mediaFetches.count { it.first == chartPath })
         assertEquals(1, widgetLoads.size)
@@ -1018,8 +1028,6 @@ class ReplyImageGalleryTest {
 
         // When the turn finishes after tools ran, the gateway MEDIA image refreshes once while generated and widget stay put.
         runOnIdle { message = message.copy(streaming = false) }
-        onNode(chartThumb).performClick()
-        val chartPreview = hasContentDescription("chart.png") and !isSelectable()
         waitUntil {
             val nodes = onAllNodes(chartPreview).fetchSemanticsNodes()
             if (nodes.size != 1) return@waitUntil false

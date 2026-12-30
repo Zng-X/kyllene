@@ -5,6 +5,16 @@ import kotlin.test.assertEquals
 
 class SharedChatMediaTest {
     @Test
+    fun filesFollowTheReplyAcrossDeliveryFormats() {
+        val reply = ChatMessage.Assistant(
+            "reply",
+            "MEDIA:/output/notes.pdf\nMap\n![Lake](/output/lake.png)\n::preview{file=\"/output/map.html\"}",
+        )
+
+        assertEquals(listOf("notes.pdf", "lake.png", "map.html"), sharedChatMedia(listOf(reply)).map { it.media.name })
+    }
+
+    @Test
     fun listsDeliveredFilesNewestFirstAndKeepsTheNewestOccurrence() {
         val messages = listOf(
             ChatMessage.Assistant("old", "MEDIA:/output/old.png MEDIA:/output/reused.png", timestamp = 10.0),

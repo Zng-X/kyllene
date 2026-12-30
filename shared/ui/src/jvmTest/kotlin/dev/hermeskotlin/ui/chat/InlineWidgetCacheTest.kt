@@ -4,14 +4,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import dev.hermeskotlin.core.chat.AgentScreen
@@ -35,6 +39,12 @@ class InlineWidgetCacheTest {
         val widgets = (1..3).map { GatewayFile("/tmp/widget-$it.html") }
         var loads = 0
         val views = mutableMapOf<String, Int>()
+        val links = mutableListOf<String>()
+        val handler = object : UriHandler {
+            override fun openUri(uri: String) { links += uri }
+        }
+        var reportTitle: ((String?) -> Unit)? = null
+        var wheel: ((String?, Boolean) -> Boolean)? = null
         var disposed = 0
         val files = WidgetFiles("chat", {
             loads++
@@ -52,6 +62,10 @@ class InlineWidgetCacheTest {
             ) {
                 Box(modifier.testTag(name))
                 DisposableEffect(Unit) {
+                    if (name == widgets.first().name) {
+                        reportTitle = onTitle
+                        wheel = keepsWheel
+                    }
                     val count = (views[name] ?: 0) + 1
                     views[name] = count
                     val established = 176 + 12 * widgets.indexOfFirst { it.name == name }
@@ -86,9 +100,11 @@ class InlineWidgetCacheTest {
         setContent {
             KoinIsolatedContext(app) {
                 HermesTheme {
-                    if (visible) Column(Modifier.width(width)) {
-                        widgets.forEach { file ->
-                            InlineWidget(ReplyMedia(file.path, file.name, false, preview = true), file, files, messageKey)
+                    CompositionLocalProvider(LocalUriHandler provides handler) {
+                        if (visible) Column(Modifier.width(width)) {
+                            widgets.forEach { file ->
+                                InlineWidget(ReplyMedia(file.path, file.name, false, preview = true), file, files, messageKey)
+                            }
                         }
                     }
                 }
@@ -97,6 +113,22 @@ class InlineWidgetCacheTest {
 
         fun heights() = widgets.map { onNodeWithTag(it.name).fetchSemanticsNode().boundsInRoot.height }
         val measured = heights()
+        widgets.forEach { onNodeWithText(it.name).assertDoesNotExist() }
+        runOnIdle {
+            val report = checkNotNull(reportTitle)
+            val scrolls = checkNotNull(wheel)
+            val link = "widgetlink:1:https://example.org/place"
+            report("widget:t||first")
+            report(link)
+            assertEquals(true, scrolls(link, true))
+            assertEquals(false, scrolls(link, false))
+            report("widget:b||first")
+            assertEquals(false, scrolls(link, true))
+            assertEquals(true, scrolls(link, false))
+            report("widgetlink:2:file:///tmp/blocked")
+            assertEquals(listOf("https://example.org/place"), links)
+        }
+        assertEquals(measured, heights())
         runOnIdle { visible = false }
         widgets.forEach { onNodeWithTag(it.name).assertDoesNotExist() }
         runOnIdle { assertEquals(3, disposed); visible = true }

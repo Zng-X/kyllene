@@ -72,6 +72,11 @@ private val TRAILING_SPACE = Regex("""(?m)[ \t]+$""")
 
 private val BLANK_LINES = Regex("""\n{3,}""")
 
+// A split inside a line must not turn its continuation into a heading, list, quote or rule.
+private val BLOCK_MARKER = Regex("""^(?:\d{1,9}(?=[.)](?:\s|$))|(?=#{1,6}(?:\s|$)|>|[-*+](?:\s|$)))""")
+
+private val THEMATIC_BREAK = Regex("""^([-*_])(?:[ \t]*\1){2,}+[ \t]*(?:\n|$)""")
+
 private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "svg")
 
 private fun isImagePath(source: String): Boolean =
@@ -84,6 +89,20 @@ private fun nameOf(source: String, alt: String = ""): String =
 /** A generated picture, shown like one the reply delivered. */
 fun GeneratedImage.asMedia(): ReplyMedia = ReplyMedia(source, nameOf(source), isImage = true, generated = true)
 
+/** One piece of a reply: Markdown, a file, a widget or consecutive pictures. */
+sealed interface ReplyPart {
+    data class Prose(val text: String) : ReplyPart
+    data class Media(val items: List<ReplyMedia>) : ReplyPart
+}
+
+/** The same reply for copy/read-aloud, media caching and inline display. */
+data class ReplyContent(val text: String, val media: List<ReplyMedia>, val parts: List<ReplyPart>)
+
+private data class Mention(val range: IntRange, val source: String, val preview: Boolean = false)
+
+/** Keep Markdown constructs intact and return any missing link definitions by prose start offset. */
+internal expect fun keepMarkdownTogether(text: String, breaks: MutableList<Int>): Map<Int, String>
+
 /**
  * Splits [text] into what to render as Markdown and the media it refers to. Every Markdown image is
  * taken out (a renderer can't load a gateway path anyway); `MEDIA:` tokens become media too, images
@@ -93,72 +112,126 @@ fun GeneratedImage.asMedia(): ReplyMedia = ReplyMedia(source, nameOf(source), is
  * tokens or bare paths) and aren't loaded again: the model often repeats the sandbox's path, which the
  * gateway can't serve.
  */
-fun extractReplyMedia(text: String, generated: List<GeneratedImage> = emptyList()): Pair<String, List<ReplyMedia>> {
+fun extractReplyMedia(text: String, generated: List<GeneratedImage> = emptyList()): Pair<String, List<ReplyMedia>> =
+    extractReplyContent(text, generated).let { it.text to it.media }
+
+/** Keep original offsets across syntaxes. A later Markdown image must not move an earlier delivery. */
+fun extractReplyContent(text: String, generated: List<GeneratedImage> = emptyList()): ReplyContent {
     val echoes = generated.flatMap { it.echoes }.toSet()
-    if ("![" !in text && "MEDIA:" !in text && "::preview" !in text && echoes.none { it in text }) return text to emptyList()
-    val media = LinkedHashMap<String, ReplyMedia>()
-    val normalized = text.replace("\r\n", "\n")
-    var cleaned = MARKDOWN_IMAGE.replaceOutsideCode(normalized) { groups ->
-        val source = groups[2]
-        media.getOrPut(source) { ReplyMedia(source, nameOf(source, groups[1]), isImage = true) }
-        ""
+    if ("![" !in text && "MEDIA:" !in text && "::preview" !in text && echoes.none { it in text }) {
+        return ReplyContent(text, emptyList(), if (text.isBlank()) emptyList() else listOf(ReplyPart.Prose(text)))
     }
-    cleaned = PREVIEW_DIRECTIVE.replaceOutsideCode(cleaned) { groups ->
-        val source = groups[1]
+    val media = mutableMapOf<String, ReplyMedia>()
+    val mentions = mutableListOf<Mention>()
+    val widgets = mutableSetOf<String>()
+    val normalized = text.replace("\r\n", "\n")
+    var masked = MARKDOWN_IMAGE.replace(maskCode(normalized)) { match ->
+        val source = normalized.substring(match.groups[2]!!.range)
+        media.getOrPut(source) {
+            ReplyMedia(source, nameOf(source, normalized.substring(match.groups[1]!!.range)), isImage = true)
+        }
+        mentions += Mention(match.range, source)
+        // Leave a neighbouring preview alone on its line without shifting it.
+        " ".repeat(match.value.length)
+    }
+    masked = PREVIEW_DIRECTIVE.replace(masked) { match ->
+        val source = normalized.substring(match.groups[1]!!.range)
         val previous = media[source]
         val html = GatewayFile.fromLink(source)?.extension in setOf("html", "htm")
+        if (html) widgets += source
         media[source] = previous?.copy(isImage = previous.isImage && !html, preview = true)
             ?: ReplyMedia(source, nameOf(source), isImage = false, preview = true)
-        ""
+        val start = match.range.first + match.value.indexOf("::preview")
+        val end = match.range.first + match.value.lastIndexOf('}')
+        mentions += Mention(start..end, source, preview = true)
+        CODE_MASK.toString().repeat(match.value.length)
     }
-    cleaned = MEDIA_TOKEN.replaceOutsideCode(cleaned) { groups ->
-        val source = groups[1]
-        media.getOrPut(source) { ReplyMedia(source, nameOf(source), isImagePath(source)) }
-        ""
+    MEDIA_TOKEN.findAll(masked).forEach { match ->
+        val source = match.groupValues[1]
+        val previous = media[source]
+        if (previous == null) media[source] = ReplyMedia(source, nameOf(source), isImagePath(source))
+        else if (!previous.isImage && source !in widgets && isImagePath(source)) media[source] = previous.copy(isImage = true)
+        // The leading spaces of this match can include an already masked picture.
+        val start = match.groups[1]!!.range.first - "MEDIA:".length
+        mentions += Mention(start..match.range.last, source)
     }
+
+    val barePaths = echoes.filter { it in normalized }.map { echo ->
+        Regex("""(^|[\s\[\{])<?${Regex.escape(echo)}>?(?=[\]\}.,!?]*(?:\s|$))""", RegexOption.MULTILINE)
+    }
+    val delivered = mutableListOf<ReplyMedia>()
+    val breaks = mutableListOf<Int>()
+    val prose = StringBuilder()
+    var from = 0
+    for (mention in mentions.sortedBy { it.range.first }) {
+        if (mention.range.first < from) continue
+        var end = mention.range.first
+        if (normalized.startsWith("MEDIA:", end)) {
+            while (end > from && normalized[end - 1] in " \t") end--
+        }
+        prose.append(normalized, from, end)
+        from = mention.range.last + 1
+        val item = media[mention.source] ?: continue
+        // An explicit preview takes the widget's place, even if the file was also delivered earlier.
+        if (!mention.preview && mention.source in widgets) continue
+        media.remove(mention.source)
+        if (item.gatewayPath in echoes || item.source in echoes) continue
+        breaks += prose.length
+        delivered += item
+    }
+    prose.append(normalized, from, normalized.length)
+    val markdown = prose.toString()
+    val definitions = keepMarkdownTogether(markdown, breaks)
+    val parts = mutableListOf<ReplyPart>()
+    var pictures: MutableList<ReplyMedia>? = null
+    var start = 0
+    fun addText(end: Int) {
+        if (end == start) return
+        val fragment = markdown.substring(start, end)
+        val inline = start > 0 && markdown[start - 1] != '\n' && !fragment.trimStart(' ', '\t').startsWith('\n')
+        val block = cleanProse(if (inline) fragment.trimStart(' ', '\t') else fragment, barePaths)
+        if (block.isNotEmpty()) {
+            pictures = null
+            val display = when {
+                !inline -> block
+                THEMATIC_BREAK.containsMatchIn(block) -> "\\$block"
+                else -> BLOCK_MARKER.replace(block) { "${it.value}\\" }
+            }
+            parts += ReplyPart.Prose(definitions[start]?.let { "$it\n\n$display" } ?: display)
+        }
+        start = end
+    }
+    delivered.forEachIndexed { index, item ->
+        addText(breaks[index])
+        // Only adjacent pictures share a gallery. Text, files and widgets end the group.
+        val group = pictures
+        if (item.isImage && group != null) group += item
+        else {
+            val items = mutableListOf(item)
+            parts += ReplyPart.Media(items)
+            pictures = items.takeIf { item.isImage }
+        }
+    }
+    addText(markdown.length)
+    val cleaned = if (delivered.isEmpty()) (parts.firstOrNull() as? ReplyPart.Prose)?.text.orEmpty()
+        else cleanProse(markdown, barePaths)
+    return ReplyContent(cleaned, delivered, parts)
+}
+
+private fun cleanProse(text: String, barePaths: List<Regex>): String {
+    var cleaned = text
     // A bare path, where it stands alone: not inside a link or code, as Desktop does it.
-    echoes.forEach { echo ->
-        cleaned = Regex("""(^|[\s\[\{])<?${Regex.escape(echo)}>?(?=[\]\}.,!?]*(?:\s|$))""", RegexOption.MULTILINE).replaceOutsideCode(cleaned) { groups ->
+    barePaths.forEach { path ->
+        cleaned = path.replaceOutsideCode(cleaned) { groups ->
             // The space before it goes too, so no gap is left before the sentence's full stop.
             groups[1].takeUnless { it == " " || it == "\t" }.orEmpty()
         }
     }
     // Lines left empty by the removal shouldn't leave gaps in the reply; code keeps its blank lines.
     cleaned = TRAILING_SPACE.replaceOutsideCode(cleaned) { "" }
-    cleaned = BLANK_LINES.replaceOutsideCode(cleaned) { "\n\n" }.trim()
-    val delivered = media.values.filterNot { it.gatewayPath in echoes || it.source in echoes }
-    val images = delivered.filter { it.isImage }
-    if (images.size < 2) return cleaned to delivered
-
-    val positions = deliveryPositions(normalized)
-    // Keep file and widget slots intact while putting the images in their original order.
-    val ordered = images.sortedBy { positions[it.source] ?: Int.MAX_VALUE }.iterator()
-    return cleaned to delivered.map { if (it.isImage) ordered.next() else it }
-}
-
-/** Read positions in extraction order, masking removed matches without shifting later offsets. */
-private fun deliveryPositions(text: String): Map<String, Int> {
-    val positions = mutableMapOf<String, Int>()
-    var masked = maskCode(text)
-
-    fun record(match: MatchResult, sourceGroup: Int) {
-        val range = match.groups[sourceGroup]!!.range
-        val source = text.substring(range)
-        val start = range.first
-        positions[source] = minOf(start, positions[source] ?: start)
-    }
-
-    masked = MARKDOWN_IMAGE.replace(masked) {
-        record(it, 2)
-        // Preserve offsets while allowing a following preview directive to be alone on the line.
-        " ".repeat(it.value.length)
-    }
-    masked = PREVIEW_DIRECTIVE.replace(masked) {
-        record(it, 1)
-        CODE_MASK.toString().repeat(it.value.length)
-    }
-    MEDIA_TOKEN.findAll(masked).forEach { record(it, 1) }
-    return positions
+    cleaned = BLANK_LINES.replaceOutsideCode(cleaned) { "\n\n" }.trim('\n')
+    // Leading indentation can be what makes the first line after a picture a code block.
+    return if (columnOf(cleaned.takeWhile { it == ' ' || it == '\t' }) >= 4) cleaned else cleaned.trimStart()
 }
 
 /**

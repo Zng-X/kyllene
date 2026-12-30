@@ -75,7 +75,7 @@ internal fun replyGalleryImages(media: List<ReplyMedia>): List<ReplyMedia> =
     media.filter { it.isImage && widgetFile(it) == null }.distinctBy { it.source }
 
 /** Belongs to one reply, even when a newly delivered image moves the gallery above the text. */
-internal class ReplyImageGalleryState {
+internal class ReplyImageGalleryState(private val initiallyShown: Boolean = true) {
     var chosenSource by mutableStateOf<String?>(null)
     private var allowedSources by mutableStateOf(emptySet<String>())
     private val retries = mutableStateMapOf<String, Int>()
@@ -86,7 +86,7 @@ internal class ReplyImageGalleryState {
     @Composable
     fun reveal(hasImages: Boolean, atEnd: Boolean, onFrame: () -> Unit): Modifier? {
         // Rows opening from history start at full height. Only a new gallery fades in.
-        var shown by remember(this) { mutableStateOf(hasImages) }
+        var shown by remember(this) { mutableStateOf(hasImages && initiallyShown) }
         if (!hasImages) {
             SideEffect { shown = false }
             return null

@@ -1,16 +1,17 @@
 package dev.hermeskotlin.core.chat
 
-/** The two media slots in a reply, above and below its text. */
+/** The reply in display order, with separate lists for the chat’s file browser. */
 data class ExtractedReplyMedia(
     val text: String,
     val delivered: List<ReplyMedia>,
     val generated: List<ReplyMedia>,
+    val parts: List<ReplyPart>,
 )
 
 fun ChatMessage.Assistant.replyMedia(unservable: List<GeneratedImage>): ExtractedReplyMedia {
     val images = tools.mapNotNull { it.generatedImage }.distinctBy { it.source }
-    val (cleaned, delivered) = extractReplyMedia(text, images + unservable)
-    return ExtractedReplyMedia(cleaned, delivered, images.map { it.asMedia() })
+    val (cleaned, delivered, parts) = extractReplyContent(text, images + unservable)
+    return ExtractedReplyMedia(cleaned, delivered, images.map { it.asMedia() }, parts)
 }
 
 @kotlinx.serialization.Serializable

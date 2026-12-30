@@ -2,6 +2,7 @@ package dev.hermeskotlin.ui.chat
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
@@ -22,7 +23,7 @@ internal actual fun rememberPdfOpener(): suspend (ByteArray) -> PdfOpen = { byte
 
 /** A widget in the app's own browser, where the runtime has one; elsewhere it says it can't show. */
 @Composable
-internal actual fun WidgetWebView(html: String, theme: WidgetTheme, name: String, modifier: Modifier, onReport: (WidgetReport) -> Unit, onFailure: (String) -> Unit) {
+internal actual fun WidgetWebView(html: String, theme: WidgetTheme, name: String, modifier: Modifier, onReport: (WidgetReport) -> Unit, onOpenLink: (String) -> Unit, onFailure: (String) -> Unit) {
     val web = rememberDesktopWeb()
     if (web == null) {
         val failure = rememberUpdatedState(onFailure)
@@ -30,13 +31,18 @@ internal actual fun WidgetWebView(html: String, theme: WidgetTheme, name: String
         return
     }
     val document = remember(html, theme) { widgetDocument(html, theme, widgetFont) }
-    web.Widget(document, name, modifier, keepsWheel = ::widgetKeepsWheel, onTitle = { widgetReport(it)?.let(onReport) }, onFailure = onFailure)
-}
-
-/** A wheel turned over a widget scrolls it while it has page left that way; at its end, the chat scrolls on. */
-private fun widgetKeepsWheel(title: String?, down: Boolean): Boolean {
-    val report = widgetReport(title) ?: WidgetReport()
-    return if (down) !report.atBottom else !report.atTop
+    // A link temporarily replaces the scroll report in the page title.
+    val lastReport = remember(document) { mutableStateOf(WidgetReport()) }
+    web.Widget(document, name, modifier, keepsWheel = { title, down ->
+        val report = widgetReport(title) ?: lastReport.value
+        if (down) !report.atBottom else !report.atTop
+    }, onTitle = { title ->
+        widgetLink(title)?.let(onOpenLink)
+        widgetReport(title)?.let { report ->
+            lastReport.value = report
+            onReport(report)
+        }
+    }, onFailure = onFailure)
 }
 
 /** Geist as base64, which every widget's document embeds; read once. */
